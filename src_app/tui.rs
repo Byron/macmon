@@ -722,7 +722,7 @@ impl App {
     block
   }
 
-  fn get_power_block<'a>(&self, label: &str, val: &'a PowerStore, temp: f32) -> Sparkline<'a> {
+  fn render_power_block(&self, f: &mut Frame, r: Rect, label: &str, val: &PowerStore, temp: f32) {
     let label_l = format!(
       "{} {:.2}W ({:.2}, {:.2})",
       // "{} {:.2}W (avg: {:.2}W, max: {:.2}W)",
@@ -734,13 +734,17 @@ impl App {
     );
 
     let label_r = if temp > 0.0 { format!("{:.1}°C", temp) } else { "".to_string() };
+    let block = self.title_block(label_l.as_str(), label_r.as_str());
+    let width = block.inner(r).width as usize;
 
-    Sparkline::default()
-      .block(self.title_block(label_l.as_str(), label_r.as_str()))
+    let w = Sparkline::default()
+      .block(block)
       .direction(RenderDirection::RightToLeft)
-      .data(&val.items)
+      // Off-screen peaks must not set the scale for the visible history.
+      .data(val.items.iter().take(width))
       .style(self.cfg.color)
-      .bar_set(bar_set())
+      .bar_set(bar_set());
+    f.render_widget(w, r);
   }
 
   fn render_freq_block(&self, f: &mut Frame, r: Rect, label: &str, val: &FreqStore) {
@@ -1061,9 +1065,9 @@ impl App {
       .constraints([Constraint::Fill(1), Constraint::Fill(1), Constraint::Fill(1)].as_ref())
       .split(iarea);
 
-    f.render_widget(self.get_power_block("CPU", &self.cpu_power, self.cpu_temp.last()), ha[0]);
-    f.render_widget(self.get_power_block("GPU", &self.gpu_power, self.gpu_temp.last()), ha[1]);
-    f.render_widget(self.get_power_block("Total", &self.sys_power, 0.0), ha[2]);
+    self.render_power_block(f, ha[0], "CPU", &self.cpu_power, self.cpu_temp.last());
+    self.render_power_block(f, ha[1], "GPU", &self.gpu_power, self.gpu_temp.last());
+    self.render_power_block(f, ha[2], "Total", &self.sys_power, 0.0);
 
     if self.show_help {
       let help = [
@@ -1137,7 +1141,7 @@ impl App {
 #[cfg(test)]
 mod tests {
   use super::{
-    App, BatteryTimer, battery_bar, battery_color, battery_label, battery_runtime,
+    App, BatteryTimer, PowerStore, battery_bar, battery_color, battery_label, battery_runtime,
     battery_runtime_key, battery_time_label, format_runtime, parse_charge_limit, power_label,
   };
   use macmon::{Metrics, sources::BatteryStatus};
@@ -1154,6 +1158,27 @@ mod tests {
       input_power_mw: None,
       remaining_energy_mwh: None,
     }
+  }
+
+  #[test]
+  fn power_charts_rescale_when_a_peak_leaves_view() {
+    let app = App::default();
+    let mut power = PowerStore::default();
+    power.push(35_181.76);
+    for _ in 0..30 {
+      power.push(93.08);
+    }
+
+    let mut term = Terminal::new(TestBackend::new(33, 6)).unwrap();
+    for (width, expected) in [(33, " "), (32, "█"), (33, " "), (32, "█")] {
+      term.backend_mut().resize(width, 6);
+      term.draw(|f| app.render_power_block(f, f.area(), "Total", &power, 0.0)).unwrap();
+      let buffer = term.backend().buffer();
+      assert_eq!(buffer[(width - 2, 4)].symbol(), expected, "chart width {width}");
+      assert_eq!(buffer[(1, 1)].symbol(), "█", "chart width {width}");
+    }
+    assert_eq!(power.items.len(), 31);
+    assert_eq!(power.max_value, 35_181.76);
   }
 
   #[test]
