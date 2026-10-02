@@ -23,6 +23,7 @@
 - 💾 RAM / Swap usage
 - 📈 Historical charts with average and max values
 - 🌡️ Average CPU / GPU temperature
+- 🌀 Fan-speed history, with CPU / GPU temperature history on fanless Macs
 - 🎨 Switchable color themes (6 variants)
 - 🪟 Can be displayed in a small window
 - 🦀 Written in Rust
@@ -86,6 +87,7 @@ Controls:
   v - switch charts view: gauge / sparkline
   d - toggle detailed CPU/RAM view
   r - switch ratio mode: scaled / active
+  t - switch between fan-speed and temperature history
   q - quit
 ```
 

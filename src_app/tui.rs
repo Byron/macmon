@@ -217,7 +217,7 @@ impl TempStore {
     }
 
     self.items.insert(0, value);
-    self.items.truncate(MAX_TEMPS);
+    self.items.truncate(MAX_SPARKLINE);
   }
 
   // https://en.wikipedia.org/wiki/Exponential_smoothing
@@ -227,7 +227,7 @@ impl TempStore {
     }
 
     // starts from most recent value, so need to be reversed
-    let mut iter = self.items.iter().rev();
+    let mut iter = self.items.iter().take(MAX_TEMPS).rev();
     let mut ema = *iter.next().unwrap_or(&0.0);
 
     for &item in iter {
@@ -241,10 +241,19 @@ impl TempStore {
 #[derive(Debug, Default)]
 struct FanStore {
   items: Vec<FanMetric>,
+  history: BTreeMap<String, Vec<Option<u64>>>,
 }
 
 impl FanStore {
   fn push(&mut self, value: Vec<FanMetric>) {
+    for history in self.history.values_mut() {
+      history.insert(0, None);
+      history.truncate(MAX_SPARKLINE);
+    }
+    for fan in &value {
+      let history = self.history.entry(fan.name.clone()).or_insert_with(|| vec![None]);
+      history[0] = Some(u64::from(fan.rpm));
+    }
     self.items = value;
   }
 
@@ -286,6 +295,7 @@ enum Event {
   ChangeView,
   TogglePerCore,
   ToggleRatioMode,
+  ToggleSensorView,
   ToggleHelp,
   IncInterval,
   DecInterval,
@@ -301,6 +311,7 @@ fn handle_key_event(key: &event::KeyEvent, tx: &mpsc::Sender<Event>) -> WithErro
     KeyCode::Char('v') => Ok(tx.send(Event::ChangeView)?),
     KeyCode::Char('d') => Ok(tx.send(Event::TogglePerCore)?),
     KeyCode::Char('r') => Ok(tx.send(Event::ToggleRatioMode)?),
+    KeyCode::Char('t') => Ok(tx.send(Event::ToggleSensorView)?),
     KeyCode::Char('?') => Ok(tx.send(Event::ToggleHelp)?),
     KeyCode::Char('+') => Ok(tx.send(Event::IncInterval)?),
     KeyCode::Char('=') => Ok(tx.send(Event::IncInterval)?), // fallback to press without shift
@@ -628,7 +639,6 @@ pub struct App {
   soc: SocInfo,
   mem: MemoryStore,
 
-  cpu_power: PowerStore,
   gpu_power: PowerStore,
   all_power: PowerStore,
   sys_power: PowerStore,
@@ -636,6 +646,7 @@ pub struct App {
   cpu_temp: TempStore,
   gpu_temp: TempStore,
   fans: FanStore,
+  fan_view: Option<bool>,
   battery: Option<BatteryStatus>,
   battery_timer: BatteryTimer,
   battery_runtime_key: Option<(usize, Option<u8>)>,
@@ -657,7 +668,6 @@ impl App {
   }
 
   fn update_metrics(&mut self, data: Metrics) {
-    self.cpu_power.push(data.cpu_power as f64);
     self.gpu_power.push(data.gpu_power as f64);
     self.all_power.push(data.all_power as f64);
     self.sys_power.push(data.sys_power as f64);
@@ -675,6 +685,14 @@ impl App {
     self.fans.push(data.fans);
 
     self.mem.push(data.memory);
+  }
+
+  fn fan_view(&self) -> bool {
+    self.fan_view.unwrap_or(!self.fans.history.is_empty())
+  }
+
+  fn toggle_sensor_view(&mut self) {
+    self.fan_view = Some(!self.fan_view());
   }
 
   fn update_battery(&mut self, battery: Option<BatteryStatus>) {
@@ -745,6 +763,65 @@ impl App {
       .style(self.cfg.color)
       .bar_set(bar_set());
     f.render_widget(w, r);
+  }
+
+  fn render_sensor_history(
+    &self,
+    f: &mut Frame,
+    r: Rect,
+    label: &str,
+    items: impl Iterator<Item = Option<u64>>,
+  ) {
+    let label_area = Rect { height: r.height.min(1), ..r };
+    f.render_widget(Paragraph::new(label).style(self.cfg.color), label_area);
+    let area = Rect { y: r.y + label_area.height, height: r.height.saturating_sub(1), ..r };
+    let w = Sparkline::default()
+      .direction(RenderDirection::RightToLeft)
+      .data(items.take(area.width as usize))
+      .absent_value_symbol(" ")
+      .style(self.cfg.color)
+      .bar_set(bar_set());
+    f.render_widget(w, area);
+  }
+
+  fn render_sensor_block(&self, f: &mut Frame, r: Rect) {
+    let fans = self.fan_view();
+    let title = if fans { "Fans [t]" } else { "Temperature [t]" };
+    let block = self.title_block(title, "");
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+
+    if fans && self.fans.history.is_empty() {
+      f.render_widget(Paragraph::new("No fans detected").style(self.cfg.color), inner);
+      return;
+    }
+
+    let count = if fans { self.fans.history.len() } else { 2 };
+    let sections = Layout::vertical(vec![Constraint::Fill(1); count]).split(inner);
+    if fans {
+      for (i, (name, history)) in self.fans.history.iter().enumerate() {
+        let rpm = history.first().copied().flatten();
+        let value = rpm.map_or_else(|| "unavailable".to_string(), |rpm| format!("{rpm} RPM"));
+        let label = format!("{name} {value}");
+        self.render_sensor_history(f, sections[i], &label, history.iter().copied());
+      }
+    } else {
+      for (i, (name, temp)) in [("CPU", &self.cpu_temp), ("GPU", &self.gpu_temp)].iter().enumerate()
+      {
+        let value = if temp.last() > 0.0 {
+          format!("{:.1}°C", temp.last())
+        } else {
+          "unavailable".to_string()
+        };
+        let label = format!("{name} {value}");
+        self.render_sensor_history(
+          f,
+          sections[i],
+          &label,
+          temp.items.iter().map(|value| Some((value * 10.0) as u64)),
+        );
+      }
+    }
   }
 
   fn render_freq_block(&self, f: &mut Frame, r: Rect, label: &str, val: &FreqStore) {
@@ -1065,7 +1142,7 @@ impl App {
       .constraints([Constraint::Fill(1), Constraint::Fill(1), Constraint::Fill(1)].as_ref())
       .split(iarea);
 
-    self.render_power_block(f, ha[0], "CPU", &self.cpu_power, self.cpu_temp.last());
+    self.render_sensor_block(f, ha[0]);
     self.render_power_block(f, ha[1], "GPU", &self.gpu_power, self.gpu_temp.last());
     self.render_power_block(f, ha[2], "Total", &self.sys_power, 0.0);
 
@@ -1077,6 +1154,7 @@ impl App {
         "v           change chart type",
         "d           toggle detail view",
         "r           change ratio mode",
+        "t           toggle fan / temperature history",
         "+ / =       increase interval",
         "-           decrease interval",
       ];
@@ -1120,6 +1198,7 @@ impl App {
         Event::ChangeView => self.cfg.next_view_type(),
         Event::TogglePerCore => self.cfg.toggle_per_core_view(),
         Event::ToggleRatioMode => self.cfg.toggle_ratio_mode(),
+        Event::ToggleSensorView => self.toggle_sensor_view(),
         Event::ToggleHelp => self.show_help = !self.show_help,
         Event::IncInterval => {
           self.cfg.inc_interval();
@@ -1141,10 +1220,12 @@ impl App {
 #[cfg(test)]
 mod tests {
   use super::{
-    App, BatteryTimer, PowerStore, battery_bar, battery_color, battery_label, battery_runtime,
-    battery_runtime_key, battery_time_label, format_runtime, parse_charge_limit, power_label,
+    App, BatteryTimer, Event, MAX_SPARKLINE, PowerStore, TempStore, battery_bar, battery_color,
+    battery_label, battery_runtime, battery_runtime_key, battery_time_label, format_runtime,
+    handle_key_event, parse_charge_limit, power_label,
   };
-  use macmon::{Metrics, sources::BatteryStatus};
+  use macmon::{FanMetric, Metrics, TempMetrics, sources::BatteryStatus};
+  use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
   use ratatui::{Terminal, backend::TestBackend, style::Color, text::Line};
   use std::time::Duration;
 
@@ -1158,6 +1239,98 @@ mod tests {
       input_power_mw: None,
       remaining_energy_mwh: None,
     }
+  }
+
+  #[test]
+  fn sensor_panel_defaults_switches_and_keeps_both_histories() {
+    let mut app = App::default();
+    let sample = |fans| Metrics {
+      fans,
+      temp: TempMetrics { cpu_temp_avg: 42.5, gpu_temp_avg: 50.0 },
+      ..Default::default()
+    };
+    let fan = |name: &str, rpm| FanMetric { name: name.to_string(), rpm, max_rpm: None };
+    let mut term = Terminal::new(TestBackend::new(80, 12)).unwrap();
+    let screen = |app: &App, term: &mut Terminal<TestBackend>| {
+      term.draw(|f| app.render_sensor_block(f, f.area())).unwrap();
+      term.backend().buffer().content.iter().map(|cell| cell.symbol()).collect::<String>()
+    };
+    let toggle = |app: &mut App| {
+      let (tx, rx) = std::sync::mpsc::channel();
+      handle_key_event(&KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE), &tx).unwrap();
+      assert!(matches!(rx.recv().unwrap(), Event::ToggleSensorView));
+      app.toggle_sensor_view();
+    };
+
+    app.update_metrics(sample(vec![]));
+    let text = screen(&app, &mut term);
+    assert!(text.contains("Temperature [t]"));
+    assert!(text.contains("CPU 42.5°C"));
+    assert!(text.contains("GPU 50.0°C"));
+    assert_eq!(term.backend().buffer()[(78, 2)].symbol(), "█");
+    assert_eq!(term.backend().buffer()[(78, 7)].symbol(), "█");
+    toggle(&mut app);
+    assert!(screen(&app, &mut term).contains("No fans detected"));
+    toggle(&mut app);
+    app.update_metrics(sample(vec![fan("fan0", 0), fan("fan1", 2000)]));
+    assert!(!app.fan_view(), "explicit choice survives metrics updates");
+
+    app.fan_view = None;
+    let text = screen(&app, &mut term);
+    assert!(text.contains("Fans [t]"), "stopped fans still select fan history");
+    assert!(text.contains("fan0 0 RPM"));
+    assert!(text.contains("fan1 2000 RPM"));
+    assert_eq!(term.backend().buffer()[(78, 5)].symbol(), " ");
+    assert_eq!(term.backend().buffer()[(78, 7)].symbol(), "█");
+    term.backend_mut().resize(120, 30);
+    term.draw(|f| app.render(f)).unwrap();
+    let text = term.backend().buffer().content.iter().map(|cell| cell.symbol()).collect::<String>();
+    assert!(text.contains("Fans [t]"));
+    assert!(!text.contains("CPU 0.00W"));
+    app.show_help = true;
+    term.draw(|f| app.render(f)).unwrap();
+    let text = term.backend().buffer().content.iter().map(|cell| cell.symbol()).collect::<String>();
+    assert!(text.contains("t           toggle fan / temperature history"));
+    app.show_help = false;
+    toggle(&mut app);
+    app.update_metrics(sample(vec![fan("fan0", 1000), fan("fan1", 3000)]));
+    assert!(screen(&app, &mut term).contains("Temperature [t]"));
+    toggle(&mut app);
+    assert_eq!(app.fans.history["fan0"], vec![Some(1000), Some(0)]);
+    assert_eq!(app.fans.history["fan1"], vec![Some(3000), Some(2000)]);
+    assert_eq!(app.cpu_temp.items.len(), 3);
+
+    app.update_metrics(sample(vec![fan("fan1", 2500)]));
+    let text = screen(&app, &mut term);
+    assert!(text.contains("fan0 unavailable"));
+    assert!(text.contains("fan1 2500 RPM"));
+    assert_eq!(app.fans.history["fan0"][0], None);
+    app.update_metrics(sample(vec![]));
+    assert!(app.fan_view(), "missing samples preserve detected fans");
+
+    for _ in 0..MAX_SPARKLINE {
+      app.update_metrics(sample(vec![fan("fan0", 1000)]));
+    }
+    assert_eq!(app.fans.history["fan0"].len(), MAX_SPARKLINE);
+    assert_eq!(app.fans.history["fan1"].len(), MAX_SPARKLINE);
+    assert_eq!(app.cpu_temp.items.len(), MAX_SPARKLINE);
+    assert_eq!(app.gpu_temp.items.len(), MAX_SPARKLINE);
+    for (width, height) in [(1, 1), (20, 3), (40, 8)] {
+      term.backend_mut().resize(width, height);
+      screen(&app, &mut term);
+      toggle(&mut app);
+      screen(&app, &mut term);
+    }
+
+    // Keeping a longer history must not change the eight-sample sensor fallback.
+    let mut temp = TempStore::default();
+    temp.push(100.0);
+    for _ in 0..8 {
+      temp.push(40.0);
+    }
+    temp.push(0.0);
+    assert_eq!(temp.last(), 40.0);
+    assert!(screen(&App::default(), &mut term).contains("CPU unavailable"));
   }
 
   #[test]
