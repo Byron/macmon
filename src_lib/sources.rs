@@ -666,6 +666,17 @@ fn battery_energy_mwh(capacity_mah: i64, voltage_mv: i64) -> Option<u64> {
   (capacity_mah > 0 && voltage_mv > 0).then(|| capacity_mah.saturating_mul(voltage_mv) / 1000)
 }
 
+fn battery_remaining_energy_mwh(props: CFDictionaryRef) -> Option<u64> {
+  let capacity = cfnum_get_i64(props, "AppleRawCurrentCapacity").or_else(|| {
+    // macOS 27 reports the remaining mAh only inside BatteryData.
+    let data = cfdict_get_val(props, "BatteryData")?;
+    cfnum_get_i64(data.cast(), "RemainingCapacity")
+  })?;
+  let voltage =
+    cfnum_get_i64(props, "AppleRawBatteryVoltage").or_else(|| cfnum_get_i64(props, "Voltage"))?;
+  battery_energy_mwh(capacity, voltage)
+}
+
 fn battery_charging_paused(on_ac_power: bool, is_charging: bool, reason: i64) -> bool {
   on_ac_power && !is_charging && reason != 0
 }
@@ -698,11 +709,7 @@ pub fn get_battery_status() -> Option<BatteryStatus> {
     .and_then(|telemetry| cfnum_get_i64(telemetry.cast(), "SystemPowerIn"))
     .and_then(|milliwatts| u32::try_from(milliwatts).ok())
     .filter(|milliwatts| *milliwatts > 0);
-  let remaining_energy_mwh = cfnum_get_i64(props, "AppleRawCurrentCapacity").and_then(|capacity| {
-    cfnum_get_i64(props, "AppleRawBatteryVoltage")
-      .or_else(|| cfnum_get_i64(props, "Voltage"))
-      .and_then(|voltage| battery_energy_mwh(capacity, voltage))
-  });
+  let remaining_energy_mwh = battery_remaining_energy_mwh(props);
   let on_ac_power = is_ac_power();
   let not_charging_reason = cfdict_get_val(props, "ChargerData")
     .and_then(|data| cfnum_get_i64(data.cast(), "NotChargingReason"))
@@ -1527,6 +1534,36 @@ mod tests {
     assert_eq!(battery_energy_mwh(7307, 12920), Some(94_406));
     assert_eq!(battery_energy_mwh(0, 12920), None);
     assert_eq!(battery_energy_mwh(-1, 12920), None);
+  }
+
+  #[test]
+  fn reads_remaining_battery_energy_from_macos_27_and_legacy_properties() {
+    use core_foundation::{
+      base::TCFType,
+      dictionary::{CFDictionary, CFMutableDictionary},
+      number::CFNumber,
+      string::CFString,
+    };
+
+    // macOS 27 keeps mAh in BatteryData; CurrentCapacity is only a percentage.
+    let data = CFDictionary::from_CFType_pairs(&[(
+      CFString::new("RemainingCapacity"),
+      CFNumber::from(4236),
+    )]);
+    let mut props = CFMutableDictionary::from_CFType_pairs(&[
+      (CFString::new("BatteryData"), data.as_CFType()),
+      (CFString::new("CurrentCapacity"), CFNumber::from(55).as_CFType()),
+      (CFString::new("Voltage"), CFNumber::from(11468).as_CFType()),
+    ]);
+    assert_eq!(battery_remaining_energy_mwh(props.as_concrete_TypeRef()), Some(48_578));
+
+    props.set(CFString::new("AppleRawCurrentCapacity"), CFNumber::from(7307).as_CFType());
+    props.set(CFString::new("AppleRawBatteryVoltage"), CFNumber::from(12920).as_CFType());
+    assert_eq!(battery_remaining_energy_mwh(props.as_concrete_TypeRef()), Some(94_406));
+
+    props.remove(CFString::new("AppleRawCurrentCapacity"));
+    props.remove(CFString::new("BatteryData"));
+    assert_eq!(battery_remaining_energy_mwh(props.as_concrete_TypeRef()), None);
   }
 
   #[test]
