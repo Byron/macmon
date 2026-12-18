@@ -5,14 +5,16 @@ use std::sync::{Arc, RwLock};
 use std::{io::stdout, process::Command, time::Instant};
 use std::{sync::mpsc, time::Duration};
 
+use crossterm::clipboard::CopyToClipboard;
 use ratatui::crossterm::{
   ExecutableCommand,
-  event::{self, KeyCode, KeyModifiers},
+  event::{self, KeyCode, KeyModifiers, MouseButton, MouseEventKind},
   terminal,
 };
 use ratatui::{prelude::*, widgets::*};
 
 use crate::config::{Config, RatioMode, TUI_MAX_MS, TUI_MIN_MS, ViewType};
+use crate::top::{Process, ProcessSampler, SAMPLE_INTERVAL, Top};
 use macmon::{
   CpuCoreMetrics, FanMetric, MemMetrics, Metrics, Sampler, SocInfo,
   sources::{BatteryStatus, get_battery_status},
@@ -42,6 +44,7 @@ fn enter_term() -> Terminal<impl Backend> {
 }
 
 fn leave_term() {
+  let _ = stdout().execute(event::DisableMouseCapture);
   terminal::disable_raw_mode().unwrap();
   stdout().execute(terminal::LeaveAlternateScreen).unwrap();
 }
@@ -291,11 +294,16 @@ fn h_stack(area: Rect) -> (Rect, Rect) {
 
 enum Event {
   Update(Box<Metrics>, Option<BatteryStatus>),
+  UpdateProcesses(Option<Vec<Process>>),
   ChangeColor,
   ChangeView,
   TogglePerCore,
   ToggleRatioMode,
   ToggleSensorView,
+  ToggleTop,
+  TopKey(KeyCode),
+  TopMouse(event::MouseEvent),
+  CopyPid,
   ToggleHelp,
   IncInterval,
   DecInterval,
@@ -304,6 +312,9 @@ enum Event {
 }
 
 fn handle_key_event(key: &event::KeyEvent, tx: &mpsc::Sender<Event>) -> WithError<()> {
+  if key.kind == event::KeyEventKind::Release {
+    return Ok(());
+  }
   match key.code {
     KeyCode::Char('q') => Ok(tx.send(Event::Quit)?),
     KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => Ok(tx.send(Event::Quit)?),
@@ -312,6 +323,11 @@ fn handle_key_event(key: &event::KeyEvent, tx: &mpsc::Sender<Event>) -> WithErro
     KeyCode::Char('d') => Ok(tx.send(Event::TogglePerCore)?),
     KeyCode::Char('r') => Ok(tx.send(Event::ToggleRatioMode)?),
     KeyCode::Char('t') => Ok(tx.send(Event::ToggleSensorView)?),
+    KeyCode::Char('p') => Ok(tx.send(Event::ToggleTop)?),
+    KeyCode::Char('y') => Ok(tx.send(Event::CopyPid)?),
+    KeyCode::Char('1'..='7') | KeyCode::Up | KeyCode::Down | KeyCode::Esc | KeyCode::Enter => {
+      Ok(tx.send(Event::TopKey(key.code))?)
+    }
     KeyCode::Char('?') => Ok(tx.send(Event::ToggleHelp)?),
     KeyCode::Char('+') => Ok(tx.send(Event::IncInterval)?),
     KeyCode::Char('=') => Ok(tx.send(Event::IncInterval)?), // fallback to press without shift
@@ -327,15 +343,31 @@ fn run_inputs_thread(tx: mpsc::Sender<Event>, tick: u64) {
     let mut last_tick = Instant::now();
 
     loop {
-      if event::poll(Duration::from_millis(tick)).unwrap() {
-        match event::read().unwrap() {
-          event::Event::Key(key) => handle_key_event(&key, &tx).unwrap(),
-          _ => {}
+      if event::poll(tick_rate).unwrap() {
+        let sent = match event::read().unwrap() {
+          event::Event::Key(key) => handle_key_event(&key, &tx).is_ok(),
+          event::Event::Mouse(mouse)
+            if matches!(
+              mouse.kind,
+              MouseEventKind::Down(MouseButton::Left)
+                | MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+            ) =>
+          {
+            tx.send(Event::TopMouse(mouse)).is_ok()
+          }
+          event::Event::Resize(..) => tx.send(Event::Tick).is_ok(),
+          _ => true,
         };
+        if !sent {
+          break;
+        }
       }
 
       if last_tick.elapsed() >= tick_rate {
-        tx.send(Event::Tick).unwrap();
+        if tx.send(Event::Tick).is_err() {
+          break;
+        }
         last_tick = Instant::now();
       }
     }
@@ -654,6 +686,8 @@ pub struct App {
   battery_runtime_current: String,
   battery_runtime_ticks: u8,
   show_help: bool,
+  show_top: bool,
+  top: Top,
 
   ecpu_freq: CpuFreqStore,
   pcpu_freq: CpuFreqStore,
@@ -1104,13 +1138,18 @@ impl App {
     }
 
     // 2nd row
-    let (c1, c2) = h_stack(iarea[1]);
-    if self.cfg.per_core_view {
-      self.render_split_mem_block(f, c1, &self.mem);
+    if self.show_top {
+      let block = self.title_block("Top [p]", "[Enter] group · [y] copy PID");
+      self.top.render(f, iarea[1], block);
     } else {
-      self.render_mem_block(f, c1, &self.mem);
+      let (c1, c2) = h_stack(iarea[1]);
+      if self.cfg.per_core_view {
+        self.render_split_mem_block(f, c1, &self.mem);
+      } else {
+        self.render_mem_block(f, c1, &self.mem);
+      }
+      self.render_freq_block(f, c2, "GPU [p]", &self.igpu_freq);
     }
-    self.render_freq_block(f, c2, "GPU", &self.igpu_freq);
 
     // 3rd row
     let label_l = format!(
@@ -1155,9 +1194,19 @@ impl App {
         "d           toggle detail view",
         "r           change ratio mode",
         "t           toggle fan / temperature history",
+        "p           toggle Top / Memory and GPU",
         "+ / =       increase interval",
         "-           decrease interval",
       ];
+      let top_help = [
+        "Click / 1–7        sort a Top column",
+        "Wheel              scroll Top",
+        "Click / ↑↓         select a row",
+        "Enter              expand or regroup a name",
+        "Click again / Esc  clear selection",
+        "y                  copy selected PID",
+      ];
+      let help = if self.show_top { [&help[..], &top_help[..]].concat() } else { help.to_vec() };
       let area = f.area();
       let width = help.iter().map(|line| line.len()).max().unwrap_or(0) as u16 + 2;
       let popup = Rect::new(
@@ -1179,41 +1228,78 @@ impl App {
     self.cfg.interval = interval.unwrap_or(self.cfg.interval).clamp(TUI_MIN_MS, TUI_MAX_MS);
     let msec = Arc::new(RwLock::new(self.cfg.interval));
 
+    let mut term = enter_term();
     let (tx, rx) = mpsc::channel::<Event>();
     run_inputs_thread(tx.clone(), 250);
     run_sampler_thread(tx.clone(), msec.clone());
 
-    let mut term = enter_term();
-
-    loop {
-      term.draw(|f| self.render(f)).unwrap();
-
-      match rx.recv()? {
-        Event::Quit => break,
-        Event::Update(data, battery) => {
-          self.update_metrics(*data);
-          self.update_battery(battery);
+    let (sample_top, requests) = mpsc::channel();
+    std::thread::spawn(move || {
+      let mut sampler = ProcessSampler::default();
+      while requests.recv().is_ok() {
+        if tx.send(Event::UpdateProcesses(sampler.sample())).is_err() {
+          break;
         }
-        Event::ChangeColor => self.cfg.next_color(),
-        Event::ChangeView => self.cfg.next_view_type(),
-        Event::TogglePerCore => self.cfg.toggle_per_core_view(),
-        Event::ToggleRatioMode => self.cfg.toggle_ratio_mode(),
-        Event::ToggleSensorView => self.toggle_sensor_view(),
-        Event::ToggleHelp => self.show_help = !self.show_help,
-        Event::IncInterval => {
-          self.cfg.inc_interval();
-          *msec.write().unwrap() = self.cfg.interval;
-        }
-        Event::DecInterval => {
-          self.cfg.dec_interval();
-          *msec.write().unwrap() = self.cfg.interval;
-        }
-        _ => {}
       }
-    }
+    });
+    let mut next_top_sample = Some(Instant::now());
+
+    let result = (|| {
+      loop {
+        if self.show_top && next_top_sample.is_some_and(|next| Instant::now() >= next) {
+          sample_top.send(())?;
+          next_top_sample = None;
+        }
+        term.draw(|f| self.render(f))?;
+
+        match rx.recv()? {
+          Event::Quit => return Ok(()),
+          Event::Update(data, battery) => {
+            self.update_metrics(*data);
+            self.update_battery(battery);
+          }
+          Event::UpdateProcesses(processes) => {
+            if let Some(processes) = processes {
+              self.top.update(processes);
+            }
+            next_top_sample = Some(Instant::now() + SAMPLE_INTERVAL);
+          }
+          Event::ChangeColor => self.cfg.next_color(),
+          Event::ChangeView => self.cfg.next_view_type(),
+          Event::TogglePerCore => self.cfg.toggle_per_core_view(),
+          Event::ToggleRatioMode => self.cfg.toggle_ratio_mode(),
+          Event::ToggleSensorView => self.toggle_sensor_view(),
+          Event::ToggleTop => {
+            self.show_top = !self.show_top;
+            if self.show_top {
+              stdout().execute(event::EnableMouseCapture)?;
+            } else {
+              stdout().execute(event::DisableMouseCapture)?;
+            }
+          }
+          Event::TopKey(key) if self.show_top && !self.show_help => self.top.key(key),
+          Event::TopMouse(mouse) if self.show_top && !self.show_help => self.top.mouse(mouse),
+          Event::CopyPid if self.show_top && !self.show_help => {
+            if let Some(pid) = self.top.selected_pid() {
+              stdout().execute(CopyToClipboard::to_clipboard_from(pid.to_string()))?;
+            }
+          }
+          Event::ToggleHelp => self.show_help = !self.show_help,
+          Event::IncInterval => {
+            self.cfg.inc_interval();
+            *msec.write().unwrap() = self.cfg.interval;
+          }
+          Event::DecInterval => {
+            self.cfg.dec_interval();
+            *msec.write().unwrap() = self.cfg.interval;
+          }
+          _ => {}
+        }
+      }
+    })();
 
     leave_term();
-    Ok(())
+    result
   }
 }
 

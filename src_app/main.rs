@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 mod config;
 mod serve;
 mod stress;
+mod top;
 mod tui;
 
 use macmon::{Metrics, Sampler, diagnostics::print_debug};

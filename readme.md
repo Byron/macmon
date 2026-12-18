@@ -88,8 +88,15 @@ Controls:
   d - toggle detailed CPU/RAM view
   r - switch ratio mode: scaled / active
   t - switch between fan-speed and temperature history
+  p - switch between the Memory/GPU charts and Top
   q - quit
 ```
+
+Top refreshes every five seconds and starts sorted by CPU%. Click a column header or press `1`–`7` to sort. Repeat to reverse the order. Scroll with the mouse wheel, or use the arrow keys to move the selection. Click a process to highlight and follow it as its rank changes. Press `y` to copy its PID to the terminal clipboard. Click the selected row again or press Esc to clear the selection.
+
+Processes with the same name share a row labeled `process-name [N]` that sums their available metrics. Select a group and press Enter to see its individual processes, then press Enter on a member to regroup it. Select an individual process to copy its PID.
+
+CPU% is relative to one core. GPU% is the GPU time reported by the driver over the sample window. Memory is resident memory (RSS). A dash indicates unavailable data, including CPU and memory counters macOS restricts for processes owned by other users.
 
 ### JSON output
 
