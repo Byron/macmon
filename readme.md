@@ -23,7 +23,7 @@
 - 💾 RAM / Swap usage
 - 📈 Historical charts with average and max values
 - 🌡️ Average CPU / GPU temperature
-- 🌀 Fan-speed history, with CPU / GPU temperature history on fanless Macs
+- 🌀 Fan-speed and CPU / GPU temperature histories
 - 🎨 Switchable color themes (6 variants)
 - 🪟 Can be displayed in a small window
 - 🦀 Written in Rust
@@ -79,7 +79,7 @@ Options:
 
 ### Interactive mode
 
-Run `macmon` without a subcommand to open the terminal UI.
+Run `macmon` without a subcommand to open the terminal UI with temperature history and the Top process panel.
 
 ```text
 Controls:
@@ -87,8 +87,8 @@ Controls:
   v - switch charts view: gauge / sparkline
   d - toggle detailed CPU/RAM view
   r - switch ratio mode: scaled / active
-  t - switch between fan-speed and temperature history
-  p - switch between the Memory/GPU charts and Top
+  t - switch between temperature and fan-speed history
+  p - switch between Top and the Memory/GPU charts
   q - quit
 ```
 

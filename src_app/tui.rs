@@ -692,7 +692,7 @@ pub struct App {
   cpu_temp: TempStore,
   gpu_temp: TempStore,
   fans: FanStore,
-  fan_view: Option<bool>,
+  fan_view: bool,
   battery: Option<BatteryStatus>,
   battery_timer: BatteryTimer,
   battery_runtime_key: Option<(usize, Option<u8>)>,
@@ -700,7 +700,7 @@ pub struct App {
   battery_runtime_current: String,
   battery_runtime_ticks: u8,
   show_help: bool,
-  show_top: bool,
+  hide_top: bool,
   top: Top,
 
   ecpu_freq: CpuFreqStore,
@@ -735,12 +735,8 @@ impl App {
     self.mem.push(data.memory);
   }
 
-  fn fan_view(&self) -> bool {
-    self.fan_view.unwrap_or(!self.fans.history.is_empty())
-  }
-
   fn toggle_sensor_view(&mut self) {
-    self.fan_view = Some(!self.fan_view());
+    self.fan_view = !self.fan_view;
   }
 
   fn update_battery(&mut self, battery: Option<BatteryStatus>) {
@@ -833,7 +829,7 @@ impl App {
   }
 
   fn render_sensor_block(&self, f: &mut Frame, r: Rect) {
-    let fans = self.fan_view();
+    let fans = self.fan_view;
     let title = if fans { "Fans [t]" } else { "Temperature [t]" };
     let block = self.title_block(title, "");
     let inner = block.inner(r);
@@ -1152,7 +1148,7 @@ impl App {
     }
 
     // 2nd row
-    if self.show_top {
+    if !self.hide_top {
       let block = self.title_block("Top [p]", "[Enter] group · [y] copy PID");
       self.top.render(f, iarea[1], block);
     } else {
@@ -1222,7 +1218,7 @@ impl App {
         "Esc                clear selection",
         "y                  copy selected PID",
       ];
-      let help = if self.show_top { [&help[..], &top_help[..]].concat() } else { help.to_vec() };
+      let help = if self.hide_top { help.to_vec() } else { [&help[..], &top_help[..]].concat() };
       let area = f.area();
       let width = help.iter().map(|line| line.len()).max().unwrap_or(0) as u16 + 2;
       let popup = Rect::new(
@@ -1261,8 +1257,11 @@ impl App {
     let mut next_top_sample = Some(Instant::now());
 
     let result = (|| {
+      if !self.hide_top {
+        stdout().execute(event::EnableMouseCapture)?;
+      }
       loop {
-        if self.show_top && next_top_sample.is_some_and(|next| Instant::now() >= next) {
+        if !self.hide_top && next_top_sample.is_some_and(|next| Instant::now() >= next) {
           sample_top.send(())?;
           next_top_sample = None;
         }
@@ -1286,18 +1285,18 @@ impl App {
           Event::ToggleRatioMode => self.cfg.toggle_ratio_mode(),
           Event::ToggleSensorView => self.toggle_sensor_view(),
           Event::ToggleTop => {
-            self.show_top = !self.show_top;
-            if self.show_top {
-              stdout().execute(event::EnableMouseCapture)?;
-            } else {
+            self.hide_top = !self.hide_top;
+            if self.hide_top {
               stdout().execute(event::DisableMouseCapture)?;
+            } else {
+              stdout().execute(event::EnableMouseCapture)?;
             }
           }
-          Event::TopKey(key) if self.show_top && !self.show_help => self.top.key(key),
+          Event::TopKey(key) if !self.hide_top && !self.show_help => self.top.key(key),
           // Ctrl-D also toggles detail view in the charts.
-          Event::TopKey(KeyCode::PageDown) if !self.show_top => self.cfg.toggle_per_core_view(),
-          Event::TopMouse(mouse) if self.show_top && !self.show_help => self.top.mouse(mouse),
-          Event::CopyPid if self.show_top && !self.show_help => {
+          Event::TopKey(KeyCode::PageDown) if self.hide_top => self.cfg.toggle_per_core_view(),
+          Event::TopMouse(mouse) if !self.hide_top && !self.show_help => self.top.mouse(mouse),
+          Event::CopyPid if !self.hide_top && !self.show_help => {
             if let Some(pid) = self.top.selected_pid() {
               stdout().execute(CopyToClipboard::to_clipboard_from(pid.to_string()))?;
             }
@@ -1383,7 +1382,11 @@ mod tests {
       app.toggle_sensor_view();
     };
 
-    app.update_metrics(sample(vec![]));
+    let mut fanless = App::default();
+    toggle(&mut fanless);
+    assert!(screen(&fanless, &mut term).contains("No fans detected"));
+
+    app.update_metrics(sample(vec![fan("fan0", 0), fan("fan1", 2000)]));
     let text = screen(&app, &mut term);
     assert!(text.contains("Temperature [t]"));
     assert!(text.contains("CPU 42.5°C"));
@@ -1391,14 +1394,8 @@ mod tests {
     assert_eq!(term.backend().buffer()[(78, 2)].symbol(), "█");
     assert_eq!(term.backend().buffer()[(78, 7)].symbol(), "█");
     toggle(&mut app);
-    assert!(screen(&app, &mut term).contains("No fans detected"));
-    toggle(&mut app);
-    app.update_metrics(sample(vec![fan("fan0", 0), fan("fan1", 2000)]));
-    assert!(!app.fan_view(), "explicit choice survives metrics updates");
-
-    app.fan_view = None;
     let text = screen(&app, &mut term);
-    assert!(text.contains("Fans [t]"), "stopped fans still select fan history");
+    assert!(text.contains("Fans [t]"));
     assert!(text.contains("fan0 0 RPM"));
     assert!(text.contains("fan1 2000 RPM"));
     assert_eq!(term.backend().buffer()[(78, 5)].symbol(), " ");
@@ -1407,6 +1404,7 @@ mod tests {
     term.draw(|f| app.render(f)).unwrap();
     let text = term.backend().buffer().content.iter().map(|cell| cell.symbol()).collect::<String>();
     assert!(text.contains("Fans [t]"));
+    assert!(text.contains("Top [p]"));
     assert!(!text.contains("CPU 0.00W"));
     app.show_help = true;
     term.draw(|f| app.render(f)).unwrap();
@@ -1419,7 +1417,7 @@ mod tests {
     toggle(&mut app);
     assert_eq!(app.fans.history["fan0"], vec![Some(1000), Some(0)]);
     assert_eq!(app.fans.history["fan1"], vec![Some(3000), Some(2000)]);
-    assert_eq!(app.cpu_temp.items.len(), 3);
+    assert_eq!(app.cpu_temp.items.len(), 2);
 
     app.update_metrics(sample(vec![fan("fan1", 2500)]));
     let text = screen(&app, &mut term);
@@ -1427,7 +1425,7 @@ mod tests {
     assert!(text.contains("fan1 2500 RPM"));
     assert_eq!(app.fans.history["fan0"][0], None);
     app.update_metrics(sample(vec![]));
-    assert!(app.fan_view(), "missing samples preserve detected fans");
+    assert!(app.fan_view, "missing samples preserve fan view");
 
     for _ in 0..MAX_SPARKLINE {
       app.update_metrics(sample(vec![fan("fan0", 1000)]));
