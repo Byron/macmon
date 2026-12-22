@@ -92,7 +92,7 @@ Controls:
   q - quit
 ```
 
-Top refreshes every five seconds and starts sorted by CPU%. Click a column header or press `1`–`7` to sort. Repeat to reverse the order. Scroll with the mouse wheel, or use the arrow keys to move the selection. Click a process to highlight and follow it as its rank changes. Press `y` to copy its PID to the terminal clipboard. Click the selected row again or press Esc to clear the selection.
+Top refreshes every five seconds and starts sorted by CPU%. Click a column header or press `1`–`7` to sort. Repeat to reverse the order. Use the mouse wheel to scroll, `j`/`k` or the arrow keys to move the selection, and `Ctrl-D`/`Ctrl-U` to move a page down or up. Click a row or press Space to toggle selection. Top keeps the selected row visible as its rank changes. Press `y` to copy its PID to the terminal clipboard or Esc to clear the selection.
 
 Processes with the same name share a row labeled `process-name [N]` that sums their available metrics. Select a group and press Enter to see its individual processes, then press Enter on a member to regroup it. Select an individual process to copy its PID.
 

@@ -127,6 +127,7 @@ pub struct Top {
   rows: Vec<ProcessRow>,
   expanded: HashSet<String>,
   selected: Option<Selection>,
+  last_selection: Option<Selection>,
   column: Column,
   reversed: bool,
   offset: usize,
@@ -200,11 +201,24 @@ impl Top {
   }
 
   fn selected_index(&self) -> Option<usize> {
-    match self.selected.as_ref()? {
+    self.selection_index(self.selected.as_ref()?)
+  }
+
+  fn selection_index(&self, selection: &Selection) -> Option<usize> {
+    match selection {
       Selection::Process(id) => {
         self.rows.iter().position(|row| matches!(row.kind, RowKind::Process(pid) if pid == *id))
       }
       Selection::Group(name) => self.rows.iter().position(|row| row.name == *name),
+    }
+  }
+
+  fn toggle_selection(&mut self, index: usize) {
+    if self.selected_index() == Some(index) {
+      self.last_selection = self.selected.take();
+    } else if let Some(row) = self.rows.get(index) {
+      self.selected = Some(row.selection());
+      self.last_selection = None;
     }
   }
 
@@ -236,14 +250,40 @@ impl Top {
   pub fn key(&mut self, key: KeyCode) {
     match key {
       KeyCode::Char(key @ '1'..='7') => self.sort_by(COLUMNS[key as usize - '1' as usize].0),
-      KeyCode::Esc => self.selected = None,
+      KeyCode::Esc => {
+        self.selected = None;
+        self.last_selection = None;
+      }
       KeyCode::Enter => self.toggle_group(),
+      KeyCode::Char(' ') if self.visible_rows() > 0 => {
+        let index = self.selected_index().or_else(|| {
+          let index = self.selection_index(self.last_selection.as_ref()?)?;
+          (self.offset..self.offset + self.visible_rows()).contains(&index).then_some(index)
+        });
+        self.toggle_selection(index.unwrap_or(self.offset));
+      }
       KeyCode::Up | KeyCode::Down => {
         let index = self.selected_index().map_or(self.offset, |index| match key {
           KeyCode::Up => index.saturating_sub(1),
           _ => (index + 1).min(self.rows.len().saturating_sub(1)),
         });
         self.selected = self.rows.get(index).map(ProcessRow::selection);
+        self.last_selection = None;
+      }
+      KeyCode::PageUp | KeyCode::PageDown => {
+        let page = self.visible_rows();
+        if page == 0 {
+          return;
+        }
+        let step = if key == KeyCode::PageUp { -(page as isize) } else { page as isize };
+        if let Some(index) = self.selected_index() {
+          let next = index.saturating_add_signed(step).min(self.rows.len() - 1);
+          if next != index {
+            self.selected = Some(self.rows[next].selection());
+          }
+        }
+        self.offset =
+          self.offset.saturating_add_signed(step).min(self.rows.len().saturating_sub(page));
       }
       _ => {}
     }
@@ -262,9 +302,7 @@ impl Top {
       }
       MouseEventKind::Down(MouseButton::Left) => {
         let index = self.offset + usize::from(event.row - self.area.y - 1);
-        if let Some(row) = self.rows.get(index) {
-          self.selected = (self.selected_index() != Some(index)).then(|| row.selection());
-        }
+        self.toggle_selection(index);
       }
       MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
         let visible = self.visible_rows();
@@ -378,6 +416,33 @@ mod tests {
   use ratatui::crossterm::event::KeyModifiers;
 
   #[test]
+  fn paging_scrolls_visible_rows_and_moves_an_existing_selection() {
+    let mut top = Top { area: Rect::new(0, 0, 80, 4), ..Default::default() };
+    top.update(
+      (1..=8)
+        .map(|pid| Process {
+          id: ProcessId { pid, birth: 1 },
+          name: format!("Process {pid}"),
+          ..Default::default()
+        })
+        .collect(),
+    );
+
+    top.key(KeyCode::PageDown);
+    assert_eq!((top.offset, top.selected_pid()), (3, None));
+    top.key(KeyCode::Char(' '));
+    assert_eq!(top.selected_pid(), Some(4));
+    top.key(KeyCode::Down);
+    top.key(KeyCode::PageDown);
+    assert_eq!((top.offset, top.selected_pid()), (5, Some(8)));
+    top.key(KeyCode::PageUp);
+    assert_eq!((top.offset, top.selected_pid()), (2, Some(5)));
+    top.key(KeyCode::PageUp);
+    top.key(KeyCode::PageUp);
+    assert_eq!((top.offset, top.selected_pid()), (0, Some(1)));
+  }
+
+  #[test]
   fn clicked_process_stays_visible_on_sort_refresh_and_resize() {
     let processes = || {
       (1..=5)
@@ -423,7 +488,11 @@ mod tests {
     render(&mut term, &mut top);
     assert_eq!(top.selected_pid(), None);
     assert!(!term.backend().buffer()[(9, 4)].modifier.contains(Modifier::REVERSED));
-    top.mouse(click(1, 4));
+    top.key(KeyCode::Char(' '));
+    assert_eq!(top.selected_pid(), Some(5));
+    top.key(KeyCode::Char(' '));
+    assert_eq!(top.selected_pid(), None);
+    top.key(KeyCode::Char(' '));
     assert_eq!(top.selected_pid(), Some(5));
 
     term.backend_mut().resize(80, 4);

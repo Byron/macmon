@@ -320,14 +320,28 @@ fn handle_key_event(key: &event::KeyEvent, tx: &mpsc::Sender<Event>) -> WithErro
     KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => Ok(tx.send(Event::Quit)?),
     KeyCode::Char('c') => Ok(tx.send(Event::ChangeColor)?),
     KeyCode::Char('v') => Ok(tx.send(Event::ChangeView)?),
+    KeyCode::Char('d') if key.modifiers == KeyModifiers::CONTROL => {
+      Ok(tx.send(Event::TopKey(KeyCode::PageDown))?)
+    }
+    KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+      Ok(tx.send(Event::TopKey(KeyCode::PageUp))?)
+    }
     KeyCode::Char('d') => Ok(tx.send(Event::TogglePerCore)?),
     KeyCode::Char('r') => Ok(tx.send(Event::ToggleRatioMode)?),
     KeyCode::Char('t') => Ok(tx.send(Event::ToggleSensorView)?),
     KeyCode::Char('p') => Ok(tx.send(Event::ToggleTop)?),
     KeyCode::Char('y') => Ok(tx.send(Event::CopyPid)?),
-    KeyCode::Char('1'..='7') | KeyCode::Up | KeyCode::Down | KeyCode::Esc | KeyCode::Enter => {
-      Ok(tx.send(Event::TopKey(key.code))?)
+    KeyCode::Char('j') if key.modifiers == KeyModifiers::NONE => {
+      Ok(tx.send(Event::TopKey(KeyCode::Down))?)
     }
+    KeyCode::Char('k') if key.modifiers == KeyModifiers::NONE => {
+      Ok(tx.send(Event::TopKey(KeyCode::Up))?)
+    }
+    KeyCode::Char('1'..='7' | ' ')
+    | KeyCode::Up
+    | KeyCode::Down
+    | KeyCode::Esc
+    | KeyCode::Enter => Ok(tx.send(Event::TopKey(key.code))?),
     KeyCode::Char('?') => Ok(tx.send(Event::ToggleHelp)?),
     KeyCode::Char('+') => Ok(tx.send(Event::IncInterval)?),
     KeyCode::Char('=') => Ok(tx.send(Event::IncInterval)?), // fallback to press without shift
@@ -1201,9 +1215,11 @@ impl App {
       let top_help = [
         "Click / 1–7        sort a Top column",
         "Wheel              scroll Top",
-        "Click / ↑↓         select a row",
+        "Click / Space      toggle selection",
+        "j / k / ↓↑         move selection",
+        "Ctrl-D / Ctrl-U    page down / up",
         "Enter              expand or regroup a name",
-        "Click again / Esc  clear selection",
+        "Esc                clear selection",
         "y                  copy selected PID",
       ];
       let help = if self.show_top { [&help[..], &top_help[..]].concat() } else { help.to_vec() };
@@ -1278,6 +1294,8 @@ impl App {
             }
           }
           Event::TopKey(key) if self.show_top && !self.show_help => self.top.key(key),
+          // Ctrl-D also toggles detail view in the charts.
+          Event::TopKey(KeyCode::PageDown) if !self.show_top => self.cfg.toggle_per_core_view(),
           Event::TopMouse(mouse) if self.show_top && !self.show_help => self.top.mouse(mouse),
           Event::CopyPid if self.show_top && !self.show_help => {
             if let Some(pid) = self.top.selected_pid() {
@@ -1325,6 +1343,23 @@ mod tests {
       input_power_mw: None,
       remaining_energy_mwh: None,
     }
+  }
+
+  #[test]
+  fn top_navigation_bindings_preserve_plain_d() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    for (key, modifiers, expected) in [
+      ('j', KeyModifiers::NONE, KeyCode::Down),
+      ('k', KeyModifiers::NONE, KeyCode::Up),
+      ('d', KeyModifiers::CONTROL, KeyCode::PageDown),
+      ('u', KeyModifiers::CONTROL, KeyCode::PageUp),
+      (' ', KeyModifiers::NONE, KeyCode::Char(' ')),
+    ] {
+      handle_key_event(&KeyEvent::new(KeyCode::Char(key), modifiers), &tx).unwrap();
+      assert!(matches!(rx.try_recv().unwrap(), Event::TopKey(code) if code == expected));
+    }
+    handle_key_event(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), &tx).unwrap();
+    assert!(matches!(rx.try_recv().unwrap(), Event::TogglePerCore));
   }
 
   #[test]
